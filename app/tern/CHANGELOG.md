@@ -55,6 +55,7 @@ versions (`src/changelog.rs`).
 - Stepping to the previous find match with a regular expression could freeze Tern in large files
 - Editing files with very long lines, like minified code, could lag while a language server was running
 - Split animations (equalizing panes, moving focus, plugin resizes) could stutter when a widened pane had a long scrollback
+- Moving focus between panes holding long agent sessions could stutter
 - Sending large files to a remote `kitten transfer` used far more CPU than needed
 - The Git graph could miss uncommitted changes in linked worktrees, keep showing them after they were undone, or skip them past 16 worktrees
 
