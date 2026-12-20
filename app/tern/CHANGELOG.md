@@ -46,6 +46,7 @@ versions (`src/changelog.rs`).
 
 - Local HTML and text files that don't name their encoding showed garbled characters in browser blocks, such as `Â·` instead of `·`
 - Scrolling or animating a view with finely detailed vector graphics could make Tern stutter
+- Tern could stutter on every sidebar change, such as a tab title or agent status, when a plugin styled the panel by the sidebar's state
 - Chats and terminals could stop showing new output until Tern restarted when other programs were running outside the window's tabs
 - Opening a file from the file manager could open an extra Tern window with a shell on Linux, or a second tab when the file was already open
 - Pressing F13–F20 did nothing in programs running in the terminal
