@@ -1489,6 +1489,12 @@ impl InputState {
 		self.handles.dragging()
 	}
 
+	/// Whether a pointer may still be making the document selection: a button
+	/// or finger is down, or a finger drags a selection handle.
+	pub const fn selection_held(&self) -> bool {
+		self.press.is_some() || self.handles.dragging()
+	}
+
 	/// Whether the fingers of the touch sequence in progress go to the
 	/// document as pointers of their own rather than pinching: the first
 	/// finger landed where `touch-action` allows no `pinch-zoom` (`none`,
@@ -1791,6 +1797,13 @@ pub fn selection_range(doc: &crate::Document, text: NodeId) -> Option<(usize, us
 /// ([`selection_source`] gives its source).
 pub fn selection_text(doc: &crate::Document) -> String {
 	select::text(doc, false)
+}
+
+/// The text from `start` to `end`, given in tree order, as
+/// [`selection_text`] gives it for a selection there: a part of the document
+/// selection, such as what it covers of one element.
+pub fn text_between(doc: &crate::Document, start: TextPos, end: TextPos) -> String {
+	select::text_between(doc, start, end)
 }
 
 /// The document selection as [`selection_text`] does, but with sources.
