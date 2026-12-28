@@ -8,26 +8,32 @@
 //! node's Markdown source it stands for.
 //!
 //! The badge shows once the selection has held still for [`STILL_MS`] with
-//! nothing pressed, so not during a drag or between the clicks of a triple
-//! click. Every [`crate::View::fit`] compares the selection to the one seen
-//! last ([`watch`]): another one takes the badge down, and so does a click
-//! on it, for as long as that selection stays. A selection over several
-//! nodes acts on the last of them with an action, with the part in it.
+//! nothing pressed, so never during a drag, and between the clicks of a
+//! triple click only when the third comes later than that. Every
+//! [`crate::View::fit`] compares the selection to the one seen last
+//! ([`watch`]): another one takes the badge down, and so does a click on it,
+//! for as long as that selection stays. A selection over several nodes acts
+//! on the last of them with an action, with the part in it.
 //!
 //! It stands right of the selection's end where the line has room there,
-//! else on the line above, so it never covers the words that follow.
+//! else on the line above (below, where that is out of sight), so it never
+//! covers the words that follow on the line, and clear of the notes' badges
+//! and the selection's drag handles.
 
 use std::{cell::RefCell, rc::Rc};
 
 use serde_json::{Map, json};
+use stencil_hash::HashSet;
 use stencil_term::{Kind, Node, surface::EpochId};
 use stencil_ui::{
-	Document, Event, EventKind, InlineStyle, NodeId, Tag, TextPos, TimerId, css::Property, gfx,
+	Document, Event, EventKind, InlineStyle, NodeId, Tag, TextPos, TimerId,
+	css::{Keyword, Property},
+	gfx,
 	input::Selection,
 };
 use tern_icons::Icon;
 
-use super::{Length, Stamp, drawn_el, drop_layer, ends, overlay};
+use super::{Length, Stamp, drawn_el, drop_layer, overlay};
 use crate::{
 	find, icons,
 	kinds::{self, chips, doc::STILL_MS},
@@ -80,12 +86,12 @@ impl<'a> Action<'a> {
 /// The action offered on the window's selection (the view state's).
 #[derive(Default)]
 pub(super) struct Offer {
-	/// The selection as last seen, wherever it lies.
-	seen:      Option<Selection>,
+	/// The nodes with an action, as last drawn.
+	nodes: HashSet<String>,
+	/// The selection as last seen ([`current`]).
+	seen:  Option<Selection>,
 	/// How far it came.
-	phase:     Phase,
-	/// `main` hears releases for it.
-	listening: bool,
+	phase: Phase,
 }
 
 impl Offer {
@@ -115,23 +121,32 @@ enum Phase {
 struct Badge {
 	/// The node it acts on.
 	node:   String,
-	/// The action a click sends.
-	act:    String,
 	/// Its element.
 	button: NodeId,
-	/// The node's revision its look was drawn from.
+	/// The node's revision its action was read from.
 	epoch:  Option<EpochId>,
-	/// What its place was measured from.
+	/// The action drawn: its name, label and icon.
+	act:    String,
+	label:  String,
+	icon:   Option<Icon>,
+	/// What its place was measured from; `None` while its node is not drawn.
 	placed: Option<Placed>,
+	/// Its top (window px in `main`) on the line above, unless it stands
+	/// beside the line.
+	above:  Option<f32>,
 }
 
 /// What a badge's place was measured from.
 #[derive(PartialEq)]
 struct Placed {
-	node:  Stamp,
-	width: f32,
-	zoom:  f32,
-	size:  Option<gfx::Size>,
+	node:    Stamp,
+	width:   f32,
+	zoom:    f32,
+	size:    Option<gfx::Size>,
+	/// The boxes in `main` it keeps clear of.
+	taken:   Vec<gfx::Rect>,
+	/// Its place on the line above is out of sight.
+	clipped: bool,
 }
 
 /// The part of the selection in a node.
@@ -145,13 +160,34 @@ struct Covered {
 /// The part of the selection in drawn `md` node `m`; `None` when it covers
 /// none of its source.
 fn covered(ui: &Document, m: &Mounted) -> Option<Covered> {
-	let ((_, start), (_, end)) = ends(ui, &find::drawn_text(ui, m.el).1)?;
+	let texts = find::drawn_nodes(ui, m.el);
+	let (start, end) = stencil_ui::input::selection_ends(ui, &texts)?;
 	let (from, to) = kinds::md::source_span(ui, m, start, end)?;
 	(from < to).then_some(Covered { start, end, from, to })
 }
 
-/// The window's selection, when it holds anything.
-fn current(ui: &Document) -> Option<Selection> {
+/// Keeps whether `node`, being drawn, has an action.
+pub(crate) fn drawn(st: &mut State, node: &Node) {
+	let nodes = &mut st.chrome.notes.offer.nodes;
+	if Action::of(node).is_none() {
+		nodes.remove(node.id());
+	} else if !nodes.contains(node.id()) {
+		nodes.insert(node.id().to_owned());
+	}
+}
+
+/// Forgets the nodes no longer in `doc`.
+pub(crate) fn prune(st: &mut State, doc: &stencil_term::Document) {
+	let nodes = &mut st.chrome.notes.offer.nodes;
+	nodes.retain(|id| doc.get(id).is_some());
+}
+
+/// The window's selection, when it holds anything and a node here whose
+/// program listens has an action.
+fn current(ui: &Document, st: &State) -> Option<Selection> {
+	if st.chrome.notes.offer.nodes.is_empty() || !st.host.listens {
+		return None;
+	}
 	ui.input().selection().filter(|s| s.anchor != s.focus)
 }
 
@@ -161,14 +197,14 @@ pub(crate) fn due(ui: &Document, st: &State) -> bool {
 	match offer.phase {
 		Phase::Due => true,
 		Phase::Held if !ui.input().selection_held() => true,
-		_ => offer.seen != current(ui),
+		_ => offer.seen != current(ui, st),
 	}
 }
 
 /// Follows the window's selection: one that changed loses its badge, and
 /// one in this view's `main` starts holding still for the next.
 pub(crate) fn watch(ui: &mut Document, st: &mut State, rc: &Rc<RefCell<State>>) {
-	let now = current(ui);
+	let now = current(ui, st);
 	let offer = &mut st.chrome.notes.offer;
 	if offer.seen == now {
 		if matches!(offer.phase, Phase::Held) && !ui.input().selection_held() {
@@ -187,29 +223,17 @@ pub(crate) fn watch(ui: &mut Document, st: &mut State, rc: &Rc<RefCell<State>>) 
 		return;
 	}
 	let timer = view::after(ui, main, rc, STILL_MS, |st, ui| {
-		let held = ui.input().selection_held();
-		st.chrome.notes.offer.phase = if held { Phase::Held } else { Phase::Due };
-		if !held {
-			wake(st, ui);
+		if ui.input().selection_held() {
+			st.chrome.notes.offer.phase = Phase::Held;
+			return;
 		}
+		// The host fits the view in the next frame.
+		st.chrome.notes.offer.phase = Phase::Due;
+		st.dirty = true;
+		let now = ui.now;
+		ui.wake_at(now);
 	});
 	st.chrome.notes.offer.phase = Phase::Still(timer);
-}
-
-/// Has the host fit the view in the next frame.
-fn wake(st: &mut State, ui: &mut Document) {
-	st.dirty = true;
-	let now = ui.now;
-	ui.wake_at(now);
-}
-
-/// The press that held the selection ended.
-fn released(st: &mut State, ui: &mut Document, _ev: &mut Event) {
-	let phase = &mut st.chrome.notes.offer.phase;
-	if matches!(phase, Phase::Held) {
-		*phase = Phase::Due;
-		wake(st, ui);
-	}
 }
 
 /// Takes the badge down, or stops waiting to show one.
@@ -250,12 +274,6 @@ fn find_node(cx: &Cx<'_>) -> Option<String> {
 /// the end of its selection as the text lays out again; true when the DOM
 /// changed.
 pub(super) fn fit(cx: &mut Cx<'_>) -> bool {
-	let main = cx.st.regions[0];
-	if !cx.st.chrome.notes.offer.listening && cx.st.chrome.notes.offer.seen.is_some() {
-		cx.st.chrome.notes.offer.listening = true;
-		cx.on_capture(main, EventKind::PointerUp, released);
-		cx.on_capture(main, EventKind::PointerCancel, released);
-	}
 	if matches!(cx.st.chrome.notes.offer.phase, Phase::Due) {
 		cx.st.chrome.notes.offer.phase = Phase::Idle;
 		let Some(node) = find_node(cx) else {
@@ -268,44 +286,73 @@ pub(super) fn fit(cx: &mut Cx<'_>) -> bool {
 		// A press leaves the selection and the keyboard where they are.
 		cx.ui.set_attr(button, "data-preserve-focus", "");
 		cx.on(button, EventKind::Click, clicked);
+		let main = cx.st.regions[0];
 		let layer = overlay(cx.ui, main, &mut cx.st.chrome.notes.layer);
 		cx.ui.append(layer, button);
-		cx.st.chrome.notes.offer.phase =
-			Phase::Shown(Badge { node, act: String::new(), button, epoch: None, placed: None });
+		cx.st.chrome.notes.offer.phase = Phase::Shown(Badge {
+			node,
+			button,
+			epoch: None,
+			act: String::new(),
+			label: String::new(),
+			icon: None,
+			placed: None,
+			above: None,
+		});
 	}
 	if !cx.st.chrome.notes.offer.shown() {
 		return false;
 	}
-	place(cx).unwrap_or_else(|| {
+	// Lent out, so that the notes and nodes can be read beside it.
+	let Phase::Shown(mut badge) = std::mem::take(&mut cx.st.chrome.notes.offer.phase) else {
+		return false;
+	};
+	let changed = place(cx, &mut badge);
+	cx.st.chrome.notes.offer.phase = Phase::Shown(badge);
+	changed.unwrap_or_else(|| {
 		hide(cx.ui, cx.st);
 		true
 	})
 }
 
-/// Draws the shown badge's look and place where they changed: whether they
+/// Draws the look and place of `badge` where they changed: whether they
 /// did, or `None` when its node or the node's action or selection is gone.
-fn place(cx: &mut Cx<'_>) -> Option<bool> {
+fn place(cx: &mut Cx<'_>, badge: &mut Badge) -> Option<bool> {
 	let main = cx.st.regions[0];
-	let Phase::Shown(badge) = &cx.st.chrome.notes.offer.phase else {
-		return None;
-	};
 	let button = badge.button;
 	let doc = cx.surface.doc();
 	let node = doc.get(&badge.node)?;
-	let el = drawn_el(cx.ui, cx.st, node.id())?;
 	let epoch = doc.node_epoch(node);
-	let action = if badge.epoch == Some(epoch) {
-		None
-	} else {
-		Some(Action::of(node)?)
-	};
-	if let Some(action) = &action {
-		dress(cx.ui, button, action);
+	let mut changed = false;
+	if badge.epoch != Some(epoch) {
+		badge.epoch = Some(epoch);
+		let action = Action::of(node)?;
+		changed = badge.act != action.act || badge.label != action.label || badge.icon != action.icon;
+		if changed {
+			dress(cx.ui, button, &action);
+			action.act.clone_into(&mut badge.act);
+			action.label.clone_into(&mut badge.label);
+			badge.icon = action.icon;
+		}
 	}
+	let Some(el) = drawn_el(cx.ui, cx.st, node.id()) else {
+		// Scrolled out of what `main` mounts, between the nodes holding the
+		// selection's ends: hidden until it is drawn again.
+		if badge.placed.take().is_some() {
+			let none = InlineStyle::new().with(Property::Display, Keyword::None);
+			cx.ui.set_style(button, none);
+			changed = true;
+		}
+		return Some(changed);
+	};
 	let region = cx.ui.rect(main).raw();
 	let zoom = cx.ui.current_zoom(main).max(f32::EPSILON);
+	let sight = cx.ui.visible_part(main).map_or(0.0, |[top, _]| top);
 	let has_box = cx.ui.node(button).layout().has_box;
-	let placed = Placed {
+	let mut taken = cx.st.chrome.notes.badges(cx.ui);
+	let handles = cx.ui.selection_handles();
+	taken.extend(handles.iter().map(|&r| r - region.origin()));
+	let mut placed = Placed {
 		node: Stamp {
 			el,
 			layout: cx.ui.layout_revision(el),
@@ -315,30 +362,27 @@ fn place(cx: &mut Cx<'_>) -> Option<bool> {
 		width: region.w,
 		zoom,
 		size: has_box.then(|| cx.ui.rect(button).raw().size()),
+		taken,
+		clipped: badge.above.is_some_and(|top| top < sight),
 	};
-	let moved = badge.placed.as_ref() != Some(&placed);
-	if moved {
-		let part = covered(cx.ui, cx.st.nodes.get(node.id())?)?;
-		// Laid out once at a place that fits any badge, then by its size.
-		let size = placed.size.unwrap_or_default();
-		let sight = cx.ui.visible_part(main).map_or(0.0, |[top, _]| top);
-		let at = spot(cx.ui, el, &part, region, sight, size, GAP * zoom)?;
-		cx.ui.set_style(
-			button,
-			InlineStyle::new()
-				.with(Property::Left, Length::Px(at.x / zoom))
-				.with(Property::Top, Length::Px(at.y / zoom))
-				.with(Property::MaxWidth, Length::Px((region.w / zoom).min(WIDTH_MAX))),
-		);
+	if badge.placed.as_ref() == Some(&placed) {
+		return Some(changed);
 	}
-	if let Phase::Shown(badge) = &mut cx.st.chrome.notes.offer.phase {
-		if let Some(action) = &action {
-			action.act.clone_into(&mut badge.act);
-		}
-		badge.epoch = Some(epoch);
-		badge.placed = Some(placed);
-	}
-	Some(action.is_some() || moved)
+	let part = covered(cx.ui, cx.st.nodes.get(node.id())?)?;
+	// Laid out once at a place that fits any badge, then by its size.
+	let size = placed.size.unwrap_or_default();
+	let at;
+	(at, badge.above) = spot(cx.ui, el, &part, region, sight, &placed.taken, size, GAP * zoom)?;
+	placed.clipped = badge.above.is_some_and(|top| top < sight);
+	badge.placed = Some(placed);
+	cx.ui.set_style(
+		button,
+		InlineStyle::new()
+			.with(Property::Left, Length::Px(at.x / zoom))
+			.with(Property::Top, Length::Px(at.y / zoom))
+			.with(Property::MaxWidth, Length::Px((region.w / zoom).min(WIDTH_MAX))),
+	);
+	Some(true)
 }
 
 /// Gives `button` the icon of `action` with its label as the tooltip, else
@@ -356,16 +400,20 @@ fn dress(ui: &mut Document, button: NodeId, action: &Action<'_>) {
 }
 
 /// Where in `region`, the box of `main` (window px from its origin) shown
-/// from `sight` down, a badge of `size` stands for `part` of the text of `el`.
+/// from `sight` down, a badge of `size` stands for `part` of the text of
+/// `el`, clear of the boxes `taken`; with its top on the line above, unless
+/// it stands beside the line.
+#[expect(clippy::too_many_arguments, reason = "one place's measurements")]
 fn spot(
 	ui: &Document,
 	el: NodeId,
 	part: &Covered,
 	region: gfx::Rect,
 	sight: f32,
+	taken: &[gfx::Rect],
 	size: gfx::Size,
 	gap: f32,
-) -> Option<gfx::Vec2> {
+) -> Option<(gfx::Vec2, Option<f32>)> {
 	let rects = ui.text_rects(part.start, part.end);
 	let line = *rects.last()?;
 	// In text that runs right to left the end is the line box's left.
@@ -384,23 +432,32 @@ fn spot(
 			.is_none_or(|next| {
 				next.x <= line.right() + 1.0 || next.y >= line.bottom() || next.bottom() <= line.y
 			});
-	let at = if free {
-		gfx::Vec2::new(after, line.center().y - size.h / 2.0)
-	} else {
-		let above = line.y - size.h;
-		let x = (end - size.w / 2.0)
-			.min(region.right() - size.w)
-			.max(region.x);
-		gfx::Vec2::new(
-			x,
-			if above < region.y + sight {
-				line.bottom()
-			} else {
-				above
-			},
-		)
+	// The taken box a badge at `at` would overlap.
+	let under = |at: gfx::Vec2| {
+		taken.iter().find(|t| {
+			at.x < t.right() && at.x + size.w > t.x && at.y < t.bottom() && at.y + size.h > t.y
+		})
 	};
-	Some(at - region.origin())
+	let line = line - region.origin();
+	let beside = gfx::Vec2::new(line.right() + gap, line.center().y - size.h / 2.0);
+	if free && under(beside).is_none() {
+		return Some((beside, None));
+	}
+	let x = (end - region.x - size.w / 2.0)
+		.min(region.w - size.w)
+		.max(0.0);
+	let mut above = gfx::Vec2::new(x, line.y - size.h);
+	while let Some(t) = under(above) {
+		above.y = t.y - size.h;
+	}
+	let mut at = above;
+	if above.y < sight {
+		at.y = line.bottom();
+		while let Some(t) = under(at) {
+			at.y = t.bottom();
+		}
+	}
+	Some((at, Some(above.y)))
 }
 
 /// A click on the badge: the program hears what is selected, and the badge

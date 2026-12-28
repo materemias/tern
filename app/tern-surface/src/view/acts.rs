@@ -33,6 +33,7 @@ pub(super) fn resolve_acts(cx: &mut Cx<'_>) {
 				}
 				continue;
 			},
+			Do::Fields(..) if !cx.st.host.listens => continue,
 			Do::Fields(act, fields) => {
 				let mut ev = action_event(cx, &id, node, &act, None, mods);
 				if let Value::Object(ev) = &mut ev {

@@ -118,7 +118,7 @@ fn a_badge_shows_once_the_gesture_is_over_and_only_where_offered() {
 	assert_eq!(named("aria-label").as_deref(), Some("Expand"));
 	assert_eq!(named("title").as_deref(), Some("Expand"));
 
-	// A node without the prop, and a selection cleared by a plain click.
+	// A node without the prop.
 	select(&mut p, "plain", "two three");
 	assert!(badges(&p).is_empty());
 	assert!(!stencil_ui::input::selection_text(&p.app.ui).is_empty());
@@ -396,4 +396,190 @@ fn the_focused_badge_answers_enter() {
 	p.key(stencil_ui::Key::Enter);
 	p.sync();
 	assert_eq!(p.events(), [event("m", "two", 4, 7)]);
+}
+
+/// The box of the one badge.
+fn badge_box(pane: &mut Pane) -> Rect {
+	let badge = badges(pane)[0];
+	pane.app.ui.rect(badge).raw()
+}
+
+fn overlap(a: Rect, b: Rect) -> bool {
+	a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
+}
+
+#[test]
+fn a_shown_badge_stays_in_sight_as_its_line_scrolls_to_the_top() {
+	let text = (0..40)
+		.map(|i| format!("Paragraph number {i} here"))
+		.collect::<Vec<_>>()
+		.join("\n\n");
+	let mut p = showing(&[offering("m", &text)]);
+	p.clip(200.0);
+	select(&mut p, "m", "Paragraph number 3");
+	let line = boxes(&p, "m", "Paragraph number 3")[0];
+	let above = badge_box(&mut p);
+	assert!(above.bottom() <= line.y + 1.0, "above the line: {above:?}");
+	p.scroll_to(line.y);
+	p.sync();
+	p.sync();
+	let (line, badge) = (boxes(&p, "m", "Paragraph number 3")[0], badge_box(&mut p));
+	assert!(badge.y >= line.bottom() - 1.0, "{badge:?} under {line:?}");
+	p.scroll_to(0.0);
+	p.sync();
+	p.sync();
+	assert_eq!(badge_box(&mut p), above, "back where it was");
+}
+
+#[test]
+fn a_surface_whose_program_is_gone_offers_nothing_and_sends_nothing() {
+	let close = |p: &mut Pane| {
+		p.screen
+			.feed(&crate::support::apc("x", &json!({"id": "s1", "keep": true})));
+	};
+	let mut p = showing(&[offering("m", "One two three four")]);
+	select(&mut p, "m", "two");
+	close(&mut p);
+	p.sync();
+	p.sync();
+	assert!(badges(&p).is_empty(), "the shown badge goes");
+	select(&mut p, "m", "two three");
+	assert!(badges(&p).is_empty(), "and none comes");
+
+	// Closed as the click is on its way.
+	let mut p = showing(&[offering("m", "One two three four")]);
+	select(&mut p, "m", "two");
+	p.events();
+	let at = badge_box(&mut p).center();
+	close(&mut p);
+	p.press(at, 1);
+	p.release(at);
+	p.sync();
+	assert!(p.events().is_empty());
+}
+
+#[test]
+fn a_finger_reaches_the_badge_beside_the_drag_handles() {
+	use stencil_ui::SelectionHandles::{Lollipop, Teardrop};
+	for look in [Lollipop, Teardrop] {
+		// At a line's end, in its middle, and on the first line in sight.
+		for (words, scrolled) in [("four", false), ("two", false), ("two", true)] {
+			let mut p = showing(&[offering("m", "Before\n\nOne two three four\n\nAfter\n\nmore")]);
+			let mut host = *p.app.ui.host_config();
+			host.caps.selection_handles = look;
+			p.app.ui.set_host_config(host);
+			if scrolled {
+				p.clip(60.0);
+				let top = boxes(&p, "m", words)[0].y;
+				p.scroll_to(top);
+				p.sync();
+			}
+			let at = boxes(&p, "m", words)[0].center();
+			p.hold_at(at);
+			p.lift(at);
+			p.sync();
+			wait(&mut p, STILL);
+			p.sync();
+			assert_eq!(p.app.ui.selection_handles().len(), 2, "handles show");
+			let badge = badge_box(&mut p);
+			for handle in p.app.ui.selection_handles() {
+				assert!(!overlap(badge, handle), "{look:?} {words} {scrolled}: {badge:?} {handle:?}");
+			}
+			if scrolled {
+				continue;
+			}
+			p.events();
+			p.tap_at(badge.center());
+			p.sync();
+			let from = "Before\n\nOne two three four".find(words).expect("there");
+			assert_eq!(p.events(), [event("m", words, from, from + words.len())], "{look:?} {words}");
+		}
+	}
+}
+
+#[test]
+fn a_badge_keeps_clear_of_a_notes_badge_on_its_line() {
+	use tern_surface::notes::{Note, Of, TextRange};
+	let mut p = Pane::new();
+	// No margin for the note's badge: it follows the words.
+	p.app.ui.add_sheet(
+		"note.css",
+		".sf-region.sf-main { padding: 0 } .sf-main > .sf-md { max-width: none; width: 100% }",
+	);
+	p.main(&[offering("m", "First\n\nOne two three")]);
+	select(&mut p, "m", "three");
+	let range = TextRange { node: "m".into(), from: 15, to: 20, of: Of::Source };
+	let note = Note {
+		id: "n".into(),
+		ranges: vec![range],
+		badge: Some("Question".into()),
+		..Note::default()
+	};
+	p.view.set_notes(&mut p.app.ui, vec![note]);
+	for _ in 0..3 {
+		p.sync();
+	}
+	let notes = p
+		.app
+		.ui
+		.query_all(".sf-note-badge:not(.sf-select-act)")
+		.expect("selector");
+	let note = p.app.ui.rect(notes[0]).raw();
+	let line = boxes(&p, "m", "three")[0];
+	assert!(note.x < line.right() + 20.0 && note.y < line.bottom(), "the note's is by the words");
+	let badge = badge_box(&mut p);
+	assert!(!overlap(badge, note), "{badge:?} over {note:?}");
+}
+
+#[test]
+fn a_badge_comes_back_with_a_node_scrolled_out_of_the_transcript() {
+	let mut nodes = vec![
+		json!({"id": "a", "k": "md", "p": {"text": "Alpha words"}}),
+		offering("b", "Beta words"),
+		json!({"id": "c", "k": "md", "p": {"text": "Gamma words"}}),
+	];
+	nodes.extend((0..120).map(|i| {
+		json!({"id": format!("n{i}"), "k": "md", "p": {"text": format!("Filler number {i}\n\nand more")}})
+	}));
+	let mut p = showing(&nodes);
+	p.clip(300.0);
+	p.sync();
+	let (from, to) = (ends(&p, "a", "Alpha").0, ends(&p, "c", "Gamma").1);
+	drag(&mut p, from, to);
+	wait(&mut p, STILL);
+	assert_eq!(badges(&p).len(), 1);
+	p.scroll_end();
+	for _ in 0..4 {
+		p.sync();
+	}
+	assert!(p.el("b").is_none_or(|el| !p.app.ui.is_attached(el)), "unmounted");
+	assert!(!stencil_ui::input::selection_text(&p.app.ui).is_empty(), "still selected");
+	p.scroll_to(0.0);
+	for _ in 0..4 {
+		p.sync();
+	}
+	assert!(p.app.ui.rect(badges(&p)[0]).raw().w > 0.0, "drawn again");
+	assert_eq!(take(&mut p), [event("b", "Beta words", 0, 10)]);
+}
+
+#[test]
+fn a_selection_where_nothing_is_offered_leaves_the_view_at_rest() {
+	let mut p = showing(&[json!({"id": "m", "k": "md", "p": {"text": "One two three"}})]);
+	p.sync();
+	let settled = |p: &Pane| {
+		let surfaces = p.screen.surfaces();
+		p.view
+			.fit_settled(&p.app.ui, surfaces.live().expect("live"))
+	};
+	assert!(settled(&p));
+	let (from, to) = ends(&p, "m", "two");
+	p.press(from, 1);
+	p.move_to(to);
+	p.release(to);
+	assert!(settled(&p), "no fit for the selection");
+	// The node starts offering: the standing selection has its badge.
+	p.frame(json!([["set", "m", {"selection_action": {"act": "expand", "label": "Expand"}}]]));
+	p.sync();
+	wait(&mut p, STILL);
+	assert_eq!(take(&mut p), [event("m", "two", 4, 7)]);
 }

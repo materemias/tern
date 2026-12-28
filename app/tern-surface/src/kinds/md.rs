@@ -705,6 +705,9 @@ fn draw_node(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 	let s = m.state::<MdState>();
 	let epoch = doc.node_epoch(node);
 	let new_revision = s.source_epoch != Some(epoch);
+	if new_revision {
+		crate::notes::action::drawn(cx.st, node);
+	}
 	let marks = new_revision
 		.then(|| read_marks(node, p))
 		.filter(|marks| *s.marks.borrow() != *marks);
@@ -1061,8 +1064,9 @@ pub(crate) fn ease(ui: &mut Document, st: &mut State) -> bool {
 
 /// Forgets the typing, the rails holding their steps open, the steps picked
 /// on the rails, and the rails counted or held by the work fold, of nodes no
-/// longer in `doc`.
+/// longer in `doc`; their actions on a selection too.
 pub(crate) fn prune(st: &mut State, doc: &TermDoc) {
+	crate::notes::action::prune(st, doc);
 	st.clocks.typing.retain(|id, _| doc.get(id).is_some());
 	st.clocks.rails.retain(|id, _| doc.get(id).is_some());
 	st.local.steps.retain(|id, _| doc.get(id).is_some());

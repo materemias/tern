@@ -1782,6 +1782,16 @@ pub fn selection_range(doc: &crate::Document, text: NodeId) -> Option<(usize, us
 	select::Bounds::new(doc)?.range_in(doc, text)
 }
 
+/// The first and last position of the document selection in `texts`, text
+/// nodes in tree order; `None` when it covers none of them.
+pub fn selection_ends(doc: &crate::Document, texts: &[NodeId]) -> Option<(TextPos, TextPos)> {
+	let bounds = select::Bounds::new(doc)?;
+	let range = |&text: &NodeId| Some((text, bounds.range_in(doc, text)?));
+	let (first, (from, _)) = texts.iter().find_map(range)?;
+	let (last, (_, to)) = texts.iter().rev().find_map(range)?;
+	Some((TextPos::new(doc, first, from), TextPos::new(doc, last, to)))
+}
+
 /// The document selection as text (DOM `getSelection().toString()`).
 ///
 /// Text nodes in tree order, a line break between lines (a blank line where
@@ -2405,7 +2415,14 @@ impl Document {
 	/// field or an edit context is focused; editing commands when the field
 	/// applied them or the edit context's handler prevented them.
 	pub fn handle_input(&mut self, event: InputEvent) -> bool {
-		handle(self, event, &crate::paint::hits)
+		let held = self.input.selection_held();
+		let handled = handle(self, event, &crate::paint::hits);
+		// Views wait for a selection's gesture to end
+		// ([`InputState::selection_held`]); letting go may change nothing else.
+		if held && !self.input.selection_held() && self.input.ordered.is_some_and(|(a, b)| a != b) {
+			self.bump();
+		}
+		handled
 	}
 
 	/// Re-hit-tests the last pointer position after content moved under a

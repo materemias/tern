@@ -220,6 +220,19 @@ pub(crate) struct Notes {
 	offer:     action::Offer,
 }
 
+impl Notes {
+	/// The boxes (window px in `main`) of the notes' badges.
+	fn badges(&self, ui: &mut Document) -> Vec<gfx::Rect> {
+		let mut boxes = Vec::new();
+		for drawn in &self.drawn {
+			if let (Some(at), Some(button)) = (drawn.badge, drawn.button) {
+				boxes.push(gfx::Rect::from_origin_size(at, ui.rect(button).raw().size()));
+			}
+		}
+		boxes
+	}
+}
+
 /// A note's last measurements and the overlay nodes that paint them.
 #[derive(Default)]
 struct Drawn {
@@ -578,18 +591,13 @@ fn ends(
 	ui: &Document,
 	runs: &[(usize, NodeId, usize)],
 ) -> Option<((usize, TextPos), (usize, TextPos))> {
-	let mut first = None;
-	let mut last = None;
-	for &(at, text_node, _) in runs {
-		let Some((from, to)) = stencil_ui::input::selection_range(ui, text_node) else {
-			continue;
-		};
-		if first.is_none() {
-			first = Some((at + from, TextPos::new(ui, text_node, from)));
-		}
-		last = Some((at + to, TextPos::new(ui, text_node, to)));
-	}
-	first.zip(last)
+	let texts: Vec<_> = runs.iter().map(|&(_, text, _)| text).collect();
+	let (first, last) = stencil_ui::input::selection_ends(ui, &texts)?;
+	let offset = |pos: TextPos| {
+		let &(at, ..) = runs.iter().find(|&&(_, text, _)| text == pos.node)?;
+		Some((at + pos.offset, pos))
+	};
+	offset(first).zip(offset(last))
 }
 
 /// The part of the selection in drawn node `node` (`m`), when it covers
