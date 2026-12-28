@@ -29,8 +29,8 @@
 //! the pointer coming onto or leaving them, queue [`Output::Note`] for the
 //! host to hand the note's owner.
 //!
-//! The overlay also holds the badge of the program's own action on a
-//! selection in its Markdown ([`action`]).
+//! [`action`] offers the program's own action on a selection in its
+//! Markdown, clear of these badges.
 
 use stencil_term::{Kind, Node, Surface, surface::part};
 use stencil_ui::{
@@ -274,25 +274,13 @@ pub(crate) fn set(ui: &mut Document, st: &mut State, notes: Vec<Note>) -> bool {
 	}
 	let n = &mut st.chrome.notes;
 	n.list = notes;
-	for old in n.drawn.drain(..) {
-		for el in old.marks.into_iter().chain(old.button) {
-			ui.remove(el);
-		}
-	}
+	n.drawn.clear();
 	n.stamp = None;
-	drop_layer(ui, n);
-	st.dirty = true;
-	true
-}
-
-/// Takes the overlay down once nothing is drawn in it.
-fn drop_layer(ui: &mut Document, notes: &mut Notes) {
-	if notes.list.is_empty()
-		&& !notes.offer.shown()
-		&& let Some(layer) = notes.layer.take()
-	{
+	if let Some(layer) = n.layer.take() {
 		ui.remove(layer);
 	}
+	st.dirty = true;
+	true
 }
 
 /// Measures and draws the notes, and the action offered on the selection,
@@ -427,9 +415,10 @@ fn drawn_span(ui: &Document, el: NodeId, from: usize, to: usize) -> Option<(Text
 	Some((pos(from, false), pos(to, true)))
 }
 
-/// The overlay over `main`, made when there is none yet.
-fn overlay(ui: &mut Document, main: NodeId, layer: &mut Option<NodeId>) -> NodeId {
-	let layer = *layer.get_or_insert_with(|| {
+/// Each note owns its marks followed by its badge. Keep the buttons
+/// attached across reflows so they retain keyboard focus and pointer state.
+fn draw(ui: &mut Document, main: NodeId, notes: &mut Notes, zoom: f32) {
+	let layer = *notes.layer.get_or_insert_with(|| {
 		let el = ui.create(Tag::Div);
 		ui.add_class(el, "sf-deco");
 		ui.add_class(el, "sf-notes");
@@ -438,13 +427,6 @@ fn overlay(ui: &mut Document, main: NodeId, layer: &mut Option<NodeId>) -> NodeI
 	if ui.parent(layer) != Some(main) {
 		ui.append(main, layer);
 	}
-	layer
-}
-
-/// Each note owns its marks followed by its badge. Keep the buttons
-/// attached across reflows so they retain keyboard focus and pointer state.
-fn draw(ui: &mut Document, main: NodeId, notes: &mut Notes, zoom: f32) {
-	let layer = overlay(ui, main, &mut notes.layer);
 	// Window px into the region's px.
 	let px = |v: f32| Length::Px(v / zoom);
 	// The first mark of the next visible note anchors newly wrapped lines.
@@ -585,21 +567,6 @@ fn hover(st: &mut State, at: Option<usize>) {
 	st.dirty = true;
 }
 
-/// The ends of the selection in `runs`, an element's drawn text
-/// ([`find::drawn_text`]): each its byte offset there and its position.
-fn ends(
-	ui: &Document,
-	runs: &[(usize, NodeId, usize)],
-) -> Option<((usize, TextPos), (usize, TextPos))> {
-	let texts: Vec<_> = runs.iter().map(|&(_, text, _)| text).collect();
-	let (first, last) = stencil_ui::input::selection_ends(ui, &texts)?;
-	let offset = |pos: TextPos| {
-		let &(at, ..) = runs.iter().find(|&&(_, text, _)| text == pos.node)?;
-		Some((at + pos.offset, pos))
-	};
-	offset(first).zip(offset(last))
-}
-
 /// The part of the selection in drawn node `node` (`m`), when it covers
 /// some of the node's own text (see [`View::selection`]).
 pub(crate) fn selected(
@@ -609,7 +576,18 @@ pub(crate) fn selected(
 	m: &Mounted,
 ) -> Option<Selected> {
 	let (text, runs) = find::drawn_text(ui, m.el);
-	let ((from, start), (to, end)) = ends(ui, &runs)?;
+	let mut first = None;
+	let mut last = None;
+	for &(at, text_node, _) in &runs {
+		let Some((from, to)) = stencil_ui::input::selection_range(ui, text_node) else {
+			continue;
+		};
+		if first.is_none() {
+			first = Some((at + from, TextPos::new(ui, text_node, from)));
+		}
+		last = Some((at + to, TextPos::new(ui, text_node, to)));
+	}
+	let ((from, start), (to, end)) = (first?, last?);
 	let id = node.id().to_owned();
 	let source = (m.kind == Kind::Md)
 		.then(|| {

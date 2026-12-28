@@ -1064,9 +1064,8 @@ pub(crate) fn ease(ui: &mut Document, st: &mut State) -> bool {
 
 /// Forgets the typing, the rails holding their steps open, the steps picked
 /// on the rails, and the rails counted or held by the work fold, of nodes no
-/// longer in `doc`; their actions on a selection too.
+/// longer in `doc`.
 pub(crate) fn prune(st: &mut State, doc: &TermDoc) {
-	crate::notes::action::prune(st, doc);
 	st.clocks.typing.retain(|id, _| doc.get(id).is_some());
 	st.clocks.rails.retain(|id, _| doc.get(id).is_some());
 	st.local.steps.retain(|id, _| doc.get(id).is_some());

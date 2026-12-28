@@ -3,7 +3,12 @@
 
 use serde_json::{Value, json};
 use stencil_math::Vec2;
-use stencil_ui::{Modifiers, NodeId, NodeKind, Pointer, PointerButton, TextPos, gfx::Rect};
+use stencil_ui::{
+	Modifiers, NodeId, NodeKind, Pointer, PointerButton, TextPos,
+	css::{Keyword, Property},
+	gfx::Rect,
+};
+use tern_surface::Chat;
 
 use crate::support::Pane;
 
@@ -24,9 +29,43 @@ fn showing(nodes: &[Value]) -> Pane {
 	pane
 }
 
-/// The badges drawn.
+/// The badges in sight.
 fn badges(pane: &Pane) -> Vec<NodeId> {
-	pane.app.ui.query_all(".sf-select-act").expect("selector")
+	let ui = &pane.app.ui;
+	let mut drawn = ui.query_all(".sf-select-act").expect("selector");
+	drawn.retain(|&b| {
+		!ui.node(b)
+			.style()
+			.computed
+			.is(Property::Visibility, Keyword::Hidden)
+	});
+	drawn
+}
+
+/// The boxes of all the text drawn in `main` but the badge's.
+fn all_text(pane: &Pane) -> Vec<Rect> {
+	let ui = &pane.app.ui;
+	let mut stack = ui.query_all(".sf-main > :not(.sf-deco)").expect("selector");
+	let mut out = Vec::new();
+	while let Some(n) = stack.pop() {
+		let node = ui.node(n);
+		if let NodeKind::Text(t) = &node.kind {
+			out.extend(ui.text_rects(TextPos::new(ui, n, 0), TextPos::new(ui, n, t.len())));
+		}
+		stack.extend(&node.children);
+	}
+	out
+}
+
+/// The one badge's box, which no text reaches into.
+fn clear_badge(pane: &mut Pane) -> Rect {
+	let badge = badge_box(pane);
+	// Boxes of adjoining lines meet but for rounding.
+	let inner = badge.outset(-0.25);
+	for text in all_text(pane) {
+		assert!(!overlap(inner, text), "{badge:?} covers {text:?}");
+	}
+	badge
 }
 
 /// The boxes of the first `words` drawn in node `id`, which lie in one text
@@ -266,34 +305,106 @@ fn code_and_tables_send_what_they_show_and_its_source() {
 }
 
 #[test]
-fn a_badge_never_covers_the_words_that_follow_and_stays_in_the_pane() {
-	for width in [800.0, 240.0] {
-		let mut p = Pane::new();
-		p.app.ui.set_viewport(width, 600.0, 1.0);
-		let text = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi.";
-		p.main(&[offering("m", &format!("{text}\n\n{text}"))]);
-		for (words, rest) in [("Alpha", " beta"), ("gamma", " delta"), ("lambda mu", " nu")] {
-			select(&mut p, "m", words);
-			let badge = p.app.ui.rect(badges(&p)[0]).raw();
-			assert!(badge.x >= 0.0 && badge.right() <= width, "{words}: {badge:?} in {width}");
-			let end = *boxes(&p, "m", words).last().expect("a line");
-			assert!((badge.center().x - end.right()).abs() < 40.0, "{words}: near its end");
-			for next in boxes(&p, "m", rest) {
-				let over = badge.x < next.right()
-					&& badge.right() > next.x
-					&& badge.y < next.bottom() - 2.0
-					&& badge.bottom() > next.y + 2.0;
-				assert!(!over || next.y > end.y + 2.0, "{words}: {badge:?} covers {next:?}");
+fn a_badge_never_covers_text_and_stays_near_and_in_the_pane() {
+	let sentence = "Alpha beta gamma, a longer delta epsilon, **zeta eta** theta iota with \
+	                `kappa` lambda and [mu nu](https://a.test) xi omicron internationally";
+	let text = format!("{sentence}, {sentence}, {sentence}.");
+	let mut missing = Vec::new();
+	let mut tried = 0;
+	for chat in [Chat::Reader, Chat::Console] {
+		for width in [240.0, 290.0, 480.0, 800.0] {
+			let mut p = Pane::new();
+			p.chat = chat;
+			p.app.ui.set_viewport(width, 600.0, 1.0);
+			p.main(&[offering("m", &format!("{text}\n\n{text}\n\n{text}"))]);
+			// Every word of the paragraph in the middle.
+			let paragraph = p.app.ui.query_all(".sf-md p").expect("selector")[1];
+			let mut stack = vec![paragraph];
+			let mut words = Vec::new();
+			while let Some(n) = stack.pop() {
+				let node = p.app.ui.node(n);
+				if let NodeKind::Text(t) = &node.kind {
+					let mut at = 0;
+					for word in t.split_inclusive(' ') {
+						let end = at + word.trim_end().len();
+						if end > at {
+							words.push((TextPos::new(&p.app.ui, n, at), TextPos::new(&p.app.ui, n, end)));
+						}
+						at += word.len();
+					}
+				}
+				stack.extend(node.children.iter().rev());
+			}
+			for (from, to) in words {
+				let lines = p.app.ui.text_rects(from, to);
+				let (first, end) = (lines[0], lines[lines.len() - 1]);
+				drag(
+					&mut p,
+					Vec2::new(first.x + 0.5, first.center().y),
+					Vec2::new(end.right() - 0.5, end.center().y),
+				);
+				wait(&mut p, STILL);
+				tried += 1;
+				if badges(&p).is_empty() {
+					missing.push((chat, width, end));
+					continue;
+				}
+				let badge = clear_badge(&mut p);
+				assert!(badge.x >= 0.0 && badge.right() <= width, "{badge:?} in {width}");
+				let away = (badge.center().y - end.center().y).abs();
+				assert!(away <= 5.5 * end.h, "{badge:?} near {end:?}");
 			}
 		}
-		// Nothing follows on the line: beside it.
-		select(&mut p, "m", "xi.");
-		let badge = p.app.ui.rect(badges(&p)[0]).raw();
-		let end = boxes(&p, "m", "xi.")[0];
-		if end.right() + badge.w + 8.0 < width {
-			assert!(badge.x > end.right() && badge.y < end.bottom(), "{badge:?} by {end:?}");
-		}
 	}
+	assert!(missing.is_empty(), "no place: {missing:?}");
+
+	// Nothing follows on the line: beside it.
+	let mut p = showing(&[offering("m", "One two three")]);
+	select(&mut p, "m", "three");
+	let end = boxes(&p, "m", "three")[0];
+	let badge = clear_badge(&mut p);
+	assert!(badge.x > end.right() && badge.x < end.right() + 10.0, "{badge:?} by {end:?}");
+	assert!((badge.center().y - end.center().y).abs() < 1.0, "{badge:?} by {end:?}");
+}
+
+#[test]
+fn a_badge_in_a_wrapped_paragraph_scrolled_to_the_top_covers_nothing() {
+	let words = (0..200)
+		.map(|i| format!("word{i}"))
+		.collect::<Vec<_>>()
+		.join(" ");
+	let mut p = Pane::new();
+	p.app.ui.set_viewport(330.0, 600.0, 1.0);
+	p.main(&[offering("m", &words)]);
+	p.clip(200.0);
+	let line = boxes(&p, "m", "word100")[0];
+	p.scroll_to(line.y);
+	p.sync();
+	select(&mut p, "m", "word100");
+	let host = p.app.ui.rect(p.host).raw();
+	let end = boxes(&p, "m", "word100")[0];
+	assert!((end.y - host.y).abs() < 2.0, "at the top: {end:?} in {host:?}");
+	let badge = clear_badge(&mut p);
+	assert!(badge.y >= host.y - 0.5 && badge.bottom() <= host.y + 200.0, "in sight: {badge:?}");
+}
+
+#[test]
+fn a_badge_with_no_clear_place_shows_once_there_is_one() {
+	let mut p = Pane::new();
+	// Every line runs the whole width, with no margin.
+	p.app
+		.ui
+		.add_sheet("full.css", ".sf-main { padding: 0 !important }");
+	p.app.ui.set_viewport(300.0, 600.0, 1.0);
+	p.main(&[offering("m", &format!("{0}x{0}", "m".repeat(600)))]);
+	select(&mut p, "m", "x");
+	assert!(badges(&p).is_empty(), "nowhere to stand");
+	p.app
+		.ui
+		.add_sheet("room.css", ".sf-main { padding: 0 60px 0 0 !important }");
+	p.sync();
+	p.sync();
+	clear_badge(&mut p);
 }
 
 #[test]
@@ -301,10 +412,17 @@ fn text_streaming_in_below_keeps_the_badge_and_its_range() {
 	let mut p = showing(&[offering("m", "First paragraph.\n\nSecond")]);
 	select(&mut p, "m", "First paragraph.");
 	let badge = badges(&p)[0];
+	p.app.ui.focus(badge);
 	p.frame(json!([["append", "m", " one goes on\n\nThird"]]));
 	p.sync();
 	wait(&mut p, STILL);
 	assert_eq!(badges(&p), [badge], "the same badge");
+	let focused = p
+		.app
+		.ui
+		.query_all(".sf-select-act:focus")
+		.expect("selector");
+	assert_eq!(focused, [badge], "still focused");
 	assert_eq!(take(&mut p), [event("m", "First paragraph.", 0, 16)]);
 }
 
@@ -367,23 +485,70 @@ fn setting_and_clearing_notes_leaves_the_badge() {
 	);
 }
 
-#[test]
-fn a_badge_at_the_top_of_a_scrolled_pane_stands_below_its_line() {
-	let text = (0..40)
-		.map(|i| format!("Paragraph number {i} here"))
+/// `n` paragraphs, each a line shorter than the one after it.
+fn staggered(n: usize) -> String {
+	(0..n)
+		.map(|i| format!("Number {i}\n\nA longer paragraph {i} here"))
 		.collect::<Vec<_>>()
-		.join("\n\n");
-	let mut p = showing(&[offering("m", &text)]);
-	p.clip(200.0);
-	let line = boxes(&p, "m", "Paragraph number 20")[0];
-	p.scroll_to(line.y);
+		.join("\n\n")
+}
+
+#[test]
+fn an_action_gained_later_shows_on_the_standing_selection_unless_its_ran() {
+	let action = json!({"selection_action": {"act": "expand", "label": "Expand"}});
+	let plain = json!({"id": "b", "k": "md", "p": {"text": "Second thought here"}});
+	let mut p = showing(&[offering("a", "First thought here"), plain]);
+	select(&mut p, "b", "Second");
+	wait(&mut p, STILL);
+	assert!(badges(&p).is_empty(), "not offered there");
+	p.frame(json!([["set", "b", action]]));
 	p.sync();
-	select(&mut p, "m", "Paragraph number 20");
-	let host = p.app.ui.rect(p.host).raw();
-	let end = boxes(&p, "m", "Paragraph number 20")[0];
-	assert!((end.y - host.y).abs() < 2.0, "at the top: {end:?} in {host:?}");
-	let badge = p.app.ui.rect(badges(&p)[0]).raw();
-	assert!(badge.y >= end.bottom() - 1.0, "{badge:?} under {end:?}");
+	p.sync();
+	assert_eq!(take(&mut p), [event("b", "Second", 0, 6)]);
+
+	// Its action ran: offered anew, by it or another, it stays away.
+	p.frame(json!([["set", "b", {"selection_action": null}]]));
+	p.sync();
+	p.frame(json!([["set", "b", action]]));
+	p.sync();
+	wait(&mut p, STILL);
+	assert!(badges(&p).is_empty(), "its action ran");
+	p.frame(
+		json!([["set", "b", {"selection_action": null}], ["set", "a", {"selection_action": null}]]),
+	);
+	p.sync();
+	p.frame(json!([["set", "b", action]]));
+	p.sync();
+	wait(&mut p, STILL);
+	assert!(badges(&p).is_empty(), "its action ran, nothing offered meanwhile");
+}
+
+#[test]
+fn a_later_node_that_starts_offering_takes_the_badge_over() {
+	let plain = json!({"id": "b", "k": "md", "p": {"text": "Second thought here"}});
+	let mut p = showing(&[offering("a", "First thought here"), plain]);
+	let (from, to) = (ends(&p, "a", "thought").0, ends(&p, "b", "Second").1);
+	drag(&mut p, from, to);
+	wait(&mut p, STILL);
+	assert_eq!(badges(&p).len(), 1);
+	p.frame(json!([["set", "b", {"selection_action": {"act": "expand", "label": "Expand"}}]]));
+	p.sync();
+	p.sync();
+	assert_eq!(take(&mut p), [event("b", "Second", 0, 6)]);
+}
+
+#[test]
+fn an_action_named_as_a_checkable_menu_entry_reports_no_check() {
+	let mut node = offering("m", "One two three");
+	node["p"]["actions"] = json!({"menu": [{"id": "expand", "label": "Expand", "checked": false}]});
+	let mut p = showing(&[node]);
+	select(&mut p, "m", "two");
+	assert_eq!(take(&mut p), [event("m", "two", 4, 7)]);
+	p.view.menu_chosen("m", None, "expand");
+	p.sync();
+	assert_eq!(p.events(), [
+		json!({"ev": "action", "sf": "s1", "id": "m", "act": "expand", "checked": true})
+	]);
 }
 
 #[test]
@@ -410,21 +575,17 @@ fn overlap(a: Rect, b: Rect) -> bool {
 
 #[test]
 fn a_shown_badge_stays_in_sight_as_its_line_scrolls_to_the_top() {
-	let text = (0..40)
-		.map(|i| format!("Paragraph number {i} here"))
-		.collect::<Vec<_>>()
-		.join("\n\n");
-	let mut p = showing(&[offering("m", &text)]);
+	let mut p = showing(&[offering("m", &staggered(20))]);
 	p.clip(200.0);
-	select(&mut p, "m", "Paragraph number 3");
-	let line = boxes(&p, "m", "Paragraph number 3")[0];
-	let above = badge_box(&mut p);
+	select(&mut p, "m", "A longer paragraph 2");
+	let line = boxes(&p, "m", "A longer paragraph 2")[0];
+	let above = clear_badge(&mut p);
 	assert!(above.bottom() <= line.y + 1.0, "above the line: {above:?}");
 	p.scroll_to(line.y);
 	p.sync();
 	p.sync();
-	let (line, badge) = (boxes(&p, "m", "Paragraph number 3")[0], badge_box(&mut p));
-	assert!(badge.y >= line.bottom() - 1.0, "{badge:?} under {line:?}");
+	let (line, badge) = (boxes(&p, "m", "A longer paragraph 2")[0], clear_badge(&mut p));
+	assert!(badge.y >= line.y - 0.5, "in sight: {badge:?} by {line:?}");
 	p.scroll_to(0.0);
 	p.sync();
 	p.sync();

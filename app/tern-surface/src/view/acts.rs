@@ -235,11 +235,17 @@ fn send_action(
 	item: Option<&str>,
 	mods: Modifiers,
 ) {
-	let ev = action_event(cx, id, node, act, item, mods);
+	let mut ev = action_event(cx, id, node, act, item, mods);
+	if item.is_none()
+		&& let Some(checked) = menu_check(cx.st, id, act)
+	{
+		// A check or radio entry of the node's context menu: its new state.
+		ev["checked"] = json!(checked);
+	}
 	cx.st.event(ev);
 }
 
-/// The event [`send_action`] sends.
+/// The event for action `act` on `node`, whatever asked for it.
 fn action_event(
 	cx: &Cx<'_>,
 	id: &str,
@@ -255,9 +261,6 @@ fn action_event(
 	};
 	if let Some(item) = item {
 		ev["item"] = json!(item);
-	} else if let Some(checked) = menu_check(cx.st, id, act) {
-		// A check or radio entry of the node's context menu: its new state.
-		ev["checked"] = json!(checked);
 	}
 	let names: Vec<&str> =
 		[(mods.shift, "shift"), (mods.secondary, "ctrl"), (mods.alt, "alt"), (mods.primary, "meta")]
